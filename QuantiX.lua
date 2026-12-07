@@ -170,13 +170,20 @@ local function loadSettings()
 				return
 			end
 
-			if file ~= {} then
+			if type(file) == "table" and next(file) ~= nil then
 				for categoryName, settingCategory in pairs(settingsTable) do
 					if file[categoryName] then
 						for settingName, setting in pairs(settingCategory) do
-							if file[categoryName][settingName] then
-								setting.Value = file[categoryName][settingName].Value
-								setting.Element:Set(getSetting(categoryName, settingName))
+							local saved = file[categoryName][settingName]
+							if saved and saved.Value ~= nil then
+								local val = saved.Value
+								if setting.Type == 'color' and type(val) == 'table' and val.R ~= nil and val.G ~= nil and val.B ~= nil then
+									val = Color3.fromRGB(val.R, val.G, val.B)
+								end
+								setting.Value = val
+								if setting.Element and setting.Element.Set then
+									setting.Element:Set(getSetting(categoryName, settingName))
+								end
 							end
 						end
 					end
@@ -661,6 +668,20 @@ local QuantiXDestroyed = false -- True when QuantiXLibrary:Destroy() is called
 -- Players refresh system (auto-update list and callbacks)
 local playerChangeCallbacks: { [number]: { cb: (players: {Player}) -> (), includeLocal: boolean? } } = {}
 local nextPlayerCbId = 1
+local emitPlayersChanged
+
+local function buildFriendsMap(players: { Player }): { [number]: boolean }
+    local map: { [number]: boolean } = {}
+    local lp = Players.LocalPlayer
+    if not lp then return map end
+    for _, plr in ipairs(players) do
+        local ok, isFriend = pcall(function()
+            return lp:IsFriendsWith(plr.UserId)
+        end)
+        map[plr.UserId] = ok and isFriend or false
+    end
+    return map
+end
 
 -- Global player list sorting
 local function defaultPlayersSort(a: Player, b: Player): boolean
@@ -669,10 +690,9 @@ end
 
 QuantiXLibrary.Sorters = {
     Default = defaultPlayersSort,
-    FriendsFirst = function(a: Player, b: Player)
-        local lp = Players.LocalPlayer
-        local af = lp and lp:IsFriendsWith(a.UserId) or false
-        local bf = lp and lp:IsFriendsWith(b.UserId) or false
+    FriendsFirst = function(a: Player, b: Player, friendsMap: { [number]: boolean }?)
+        local af = friendsMap and friendsMap[a.UserId] or false
+        local bf = friendsMap and friendsMap[b.UserId] or false
         if af ~= bf then
             return af and not bf
         end
@@ -691,29 +711,34 @@ function QuantiXLibrary:SetPlayersSort(sortFunc: ((a: Player, b: Player) -> bool
     -- Force a re-sync for all subscribers
     task.defer(function()
         if not QuantiXDestroyed then
-            for _, _ in pairs(playerChangeCallbacks) do end -- touch table
-            -- Emit will rebuild order for listeners
             emitPlayersChanged()
         end
     end)
 end
 
-function QuantiXLibrary:GetPlayersList(includeLocal: boolean?): { Player }
+function QuantiXLibrary:GetPlayersList(includeLocal: boolean?, excludePlayer: Player?): { Player }
     local list = {}
     for _, plr in ipairs(Players:GetPlayers()) do
-        if includeLocal or plr ~= Players.LocalPlayer then
+        if plr ~= excludePlayer and (includeLocal or plr ~= Players.LocalPlayer) then
             table.insert(list, plr)
         end
     end
     local comparator = QuantiXLibrary.PlayersSortFunc or defaultPlayersSort
-    table.sort(list, comparator)
+    if comparator == QuantiXLibrary.Sorters.FriendsFirst then
+        local friendsMap = buildFriendsMap(list)
+        table.sort(list, function(a, b)
+            return QuantiXLibrary.Sorters.FriendsFirst(a, b, friendsMap)
+        end)
+    else
+        table.sort(list, comparator)
+    end
     return list
 end
 
-local function emitPlayersChanged()
+emitPlayersChanged = function(excludePlayer: Player?)
     for id, entry in pairs(playerChangeCallbacks) do
         local ok, err = pcall(function()
-            entry.cb(QuantiXLibrary:GetPlayersList(entry.includeLocal))
+            entry.cb(QuantiXLibrary:GetPlayersList(entry.includeLocal, excludePlayer))
         end)
         if not ok then
             warn("QuantiX | OnPlayersChanged callback error:", err)
@@ -741,8 +766,8 @@ end
 Players.PlayerAdded:Connect(function()
     emitPlayersChanged()
 end)
-Players.PlayerRemoving:Connect(function()
-    emitPlayersChanged()
+Players.PlayerRemoving:Connect(function(leavingPlayer)
+    emitPlayersChanged(leavingPlayer)
 end)
 
 function QuantiXLibrary:ResyncPlayers()
@@ -757,7 +782,10 @@ end
 function QuantiXLibrary:SortPlayersFriendsFirst(players: { Player }): { Player }
     local copy = {}
     for i = 1, #players do copy[i] = players[i] end
-    table.sort(copy, QuantiXLibrary.Sorters.FriendsFirst)
+    local friendsMap = buildFriendsMap(copy)
+    table.sort(copy, function(a, b)
+        return QuantiXLibrary.Sorters.FriendsFirst(a, b, friendsMap)
+    end)
     return copy
 end
 
@@ -768,7 +796,10 @@ function QuantiXLibrary:GetPlayersListFriendsFirst(includeLocal: boolean?): { Pl
             table.insert(list, plr)
         end
     end
-    table.sort(list, QuantiXLibrary.Sorters.FriendsFirst)
+    local friendsMap = buildFriendsMap(list)
+    table.sort(list, function(a, b)
+        return QuantiXLibrary.Sorters.FriendsFirst(a, b, friendsMap)
+    end)
     return list
 end
 
@@ -794,6 +825,7 @@ repeat
 		warned = true
 	end
 
+	local toDestroy
 	toDestroy, QuantiX = QuantiX, useStudio and script.Parent:FindFirstChild('QuantiX') or game:GetObjects("rbxassetid://10804731440")[1]
 	if toDestroy and not useStudio then toDestroy:Destroy() end
 
@@ -831,7 +863,8 @@ end
 
 
 local minSize = Vector2.new(1024, 768)
-local useMobileSizing
+local useMobileSizing = false
+local useMobilePrompt = false
 
 if QuantiX.AbsoluteSize.X < minSize.X and QuantiX.AbsoluteSize.Y < minSize.Y then
 	useMobileSizing = true
@@ -983,9 +1016,15 @@ end
 
 local function ChangeTheme(Theme)
 	if typeof(Theme) == 'string' then
-        SelectedTheme = QuantiXLibrary.Theme[Theme]
+		local targetTheme = QuantiXLibrary.Theme[Theme]
+		if not targetTheme then
+			error("QuantiX | Theme not found: " .. tostring(Theme))
+		end
+		SelectedTheme = targetTheme
 	elseif typeof(Theme) == 'table' then
-        SelectedTheme = Theme
+		SelectedTheme = Theme
+	else
+		error("QuantiX | Invalid theme type")
 	end
 
     -- Re-apply user accent override if present
@@ -1026,7 +1065,9 @@ local function ChangeTheme(Theme)
 		for _, Element in ipairs(TabPage:GetChildren()) do
 			if Element.ClassName == "Frame" and Element.Name ~= "Placeholder" and Element.Name ~= "SectionSpacing" and Element.Name ~= "Divider" and Element.Name ~= "SectionTitle" and Element.Name ~= "SearchTitle-fsefsefesfsefesfesfThanks" then
 				Element.BackgroundColor3 = SelectedTheme.ElementBackground
-				Element.UIStroke.Color = SelectedTheme.ElementStroke
+				if Element:FindFirstChild("UIStroke") then
+					Element.UIStroke.Color = SelectedTheme.ElementStroke
+				end
 			end
 		end
 	end
@@ -1499,7 +1540,9 @@ local function Hide(notify: boolean?)
 	TweenService:Create(Main.Topbar.Title, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {TextTransparency = 1}):Play()
 	TweenService:Create(Main.Shadow.Image, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {ImageTransparency = 1}):Play()
 	TweenService:Create(Topbar.UIStroke, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-	TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
+	if dragBarCosmetic then
+		TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
+	end
 
 	if useMobilePrompt and MPrompt then
 		TweenService:Create(MPrompt, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {Size = UDim2.new(0, 120, 0, 30), Position = UDim2.new(0.5, 0, 0, 20), BackgroundTransparency = 0.3}):Play()
@@ -1521,7 +1564,7 @@ local function Hide(notify: boolean?)
 		end
 	end
 
-	dragInteract.Visible = false
+	if dragInteract then dragInteract.Visible = false end
 
 	for _, tab in ipairs(Elements:GetChildren()) do
 		if tab.Name ~= "Template" and tab.ClassName == "ScrollingFrame" and tab.Name ~= "Placeholder" then
@@ -1645,9 +1688,11 @@ local function Unhide()
 		task.spawn(Maximise)
 	end
 
-	dragBar.Position = useMobileSizing and UDim2.new(0.5, 0, 0.5, dragOffsetMobile) or UDim2.new(0.5, 0, 0.5, dragOffset)
+	if dragBar then
+		dragBar.Position = useMobileSizing and UDim2.new(0.5, 0, 0.5, dragOffsetMobile) or UDim2.new(0.5, 0, 0.5, dragOffset)
+	end
 
-	dragInteract.Visible = true
+	if dragInteract then dragInteract.Visible = true end
 
 	for _, TopbarButton in ipairs(Topbar:GetChildren()) do
 		if TopbarButton.ClassName == "ImageButton" then
@@ -1701,7 +1746,9 @@ local function Unhide()
 		end
 	end
 
-	TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 0.5}):Play()
+	if dragBarCosmetic then
+		TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 0.5}):Play()
+	end
 
 	task.wait(0.5)
 	Minimised = false
@@ -1750,7 +1797,9 @@ local function Minimise()
 		end
 	end
 
-	TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
+	if dragBarCosmetic then
+		TweenService:Create(dragBarCosmetic, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {BackgroundTransparency = 1}):Play()
+	end
 	TweenService:Create(Topbar.UIStroke, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 	TweenService:Create(Main.Shadow.Image, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {ImageTransparency = 1}):Play()
 	TweenService:Create(Topbar.CornerRepair, TweenInfo.new(0.5, Enum.EasingStyle.Exponential), {BackgroundTransparency = 1}):Play()
@@ -1768,9 +1817,24 @@ local function Minimise()
 end
 
 local function saveSettings() -- Save settings to config file
+	local serializable = {}
+	for categoryName, settingCategory in pairs(settingsTable) do
+		serializable[categoryName] = {}
+		for settingName, setting in pairs(settingCategory) do
+			local val = setting.Value
+			if typeof(val) == "Color3" then
+				val = PackColor(val)
+			end
+			serializable[categoryName][settingName] = {
+				Type = setting.Type,
+				Value = val,
+				Name = setting.Name,
+			}
+		end
+	end
 	local encoded
 	local success, err = pcall(function()
-		encoded = HttpService:JSONEncode(settingsTable)
+		encoded = HttpService:JSONEncode(serializable)
 	end)
 
 	if success then
@@ -1886,10 +1950,12 @@ local function createSettings(window)
                     MultipleOptions = setting.MultipleOptions or false,
                     Ext = true,
                     Callback = function(Options)
-                        local chosen = Options and Options[1]
-                        updateSetting(categoryName, settingName, chosen)
-                        if categoryName == 'Interface' and settingName == 'theme' then
-                            window.ModifyTheme(chosen)
+                        local chosen = type(Options) == "table" and Options[1] or Options
+                        if chosen then
+                            updateSetting(categoryName, settingName, chosen)
+                            if categoryName == 'Interface' and settingName == 'theme' then
+                                window.ModifyTheme(chosen)
+                            end
                         end
                     end,
                 })
@@ -1927,7 +1993,7 @@ local function createSettings(window)
             if settingsTable.Interface.performanceMode then
                 setPerformanceMode(settingsTable.Interface.performanceMode.Value and true or false)
             end
-            if settingsTable.Interface.accentColor and settingsTable.Interface.accentColor.Value then
+            if settingsTable.Interface.accentColor and typeof(settingsTable.Interface.accentColor.Value) == "Color3" then
                 UserAccentColor = settingsTable.Interface.accentColor.Value
                 ChangeTheme(SelectedTheme)
             end
@@ -1995,7 +2061,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 	LoadingFrame.Title.TextTransparency = 1
 	LoadingFrame.Subtitle.TextTransparency = 1
 
-	if Settings.ShowText then
+	if Settings.ShowText and MPrompt then
 		MPrompt.Title.Text = 'Show '..Settings.ShowText
 	end
 
@@ -2129,8 +2195,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 	if (Settings.KeySystem) then
 		if not Settings.KeySettings then
 			Passthrough = true
-			return
-		end
+		else
 
 		if isfolder and not isfolder(QuantiXFolder.."/Key System") then
 			makefolder(QuantiXFolder.."/Key System")
@@ -2322,6 +2387,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 		else
 			Passthrough = true
 		end
+		end
 	end
 	if Settings.KeySystem then
 		repeat task.wait() until Passthrough
@@ -2392,7 +2458,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 		TabPage.Name = Name
 		TabPage.Visible = true
 
-		TabPage.LayoutOrder = #Elements:GetChildren() or Ext and 10000
+		TabPage.LayoutOrder = (Ext and 10000) or #Elements:GetChildren()
 
 		for _, TemplateElement in ipairs(TabPage:GetChildren()) do
 			if TemplateElement.ClassName == "Frame" and TemplateElement.Name ~= "Placeholder" then
@@ -2516,7 +2582,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 					local uiObject = nil
 					pcall(function()
 						-- ButtonValue returned doesn't expose the frame directly; try to infer from last created child
-						uiObject = Elements[Elements.UIPageLayout.CurrentPage.Name]:FindFirstChild(plr.DisplayName .. " (" .. plr.Name .. ")")
+						uiObject = TabPage:FindFirstChild(plr.DisplayName .. " (" .. plr.Name .. ")")
 					end)
 					if uiObject and uiObject.ClassName == "Frame" then
 						uiObject.LayoutOrder = index
@@ -2763,8 +2829,9 @@ function QuantiXLibrary:CreateWindow(Settings)
 				then 
 					ColorPicker.HexInput.InputBox.Text = hex 
 				end
-				pcall(function()ColorPickerSettings.Callback(Color3.fromHSV(h,s,v))end)
-				local r,g,b = math.floor((h*255)+0.5),math.floor((s*255)+0.5),math.floor((v*255)+0.5)
+				local hsvColor = Color3.fromHSV(h,s,v)
+				pcall(function()ColorPickerSettings.Callback(hsvColor)end)
+				local r,g,b = math.floor((hsvColor.R*255)+0.5),math.floor((hsvColor.G*255)+0.5),math.floor((hsvColor.B*255)+0.5)
 				ColorPickerSettings.Color = Color3.fromRGB(r,g,b)
 				if not ColorPickerSettings.Ext then
 					SaveConfiguration()
@@ -2785,7 +2852,8 @@ function QuantiXLibrary:CreateWindow(Settings)
 				else 
 					box.Text = tostring(save)
 				end
-				local r,g,b = math.floor((h*255)+0.5),math.floor((s*255)+0.5),math.floor((v*255)+0.5)
+				local hsvColor = Color3.fromHSV(h,s,v)
+				local r,g,b = math.floor((hsvColor.R*255)+0.5),math.floor((hsvColor.G*255)+0.5),math.floor((hsvColor.B*255)+0.5)
 				ColorPickerSettings.Color = Color3.fromRGB(r,g,b)
 				if not ColorPickerSettings.Ext then
 					SaveConfiguration(ColorPickerSettings.Flag..'\n'..tostring(ColorPickerSettings.Color))
@@ -3317,7 +3385,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 									Dropdown.Selected.Text = "Various"
 								end
 							else
-								Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+								Dropdown.Selected.Text = DropdownSettings.CurrentOption[1] or (DropdownSettings.Placeholder or "None")
 							end
 						else
 							if not DropdownSettings.MultipleOptions then
@@ -3428,12 +3496,12 @@ function QuantiXLibrary:CreateWindow(Settings)
 						Dropdown.Selected.Text = "Various"
 					end
 				else
-					Dropdown.Selected.Text = DropdownSettings.CurrentOption[1]
+					Dropdown.Selected.Text = DropdownSettings.CurrentOption[1] or (DropdownSettings.Placeholder or "None")
 				end
 
 
 				local Success, Response = pcall(function()
-					DropdownSettings.Callback(NewOption)
+					DropdownSettings.Callback(DropdownSettings.CurrentOption)
 				end)
 				if not Success then
 					TweenService:Create(Dropdown, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = Color3.fromRGB(85, 0, 0)}):Play()
@@ -3632,6 +3700,9 @@ function QuantiXLibrary:CreateWindow(Settings)
 		-- Toggle
 		function Tab:CreateToggle(ToggleSettings)
 			local ToggleValue = {}
+			if ToggleSettings.CurrentValue == nil and ToggleSettings.Default ~= nil then
+				ToggleSettings.CurrentValue = ToggleSettings.Default
+			end
 
 			local Toggle = Elements.Template.Toggle:Clone()
 			Toggle.Name = ToggleSettings.Name
@@ -3816,9 +3887,13 @@ function QuantiXLibrary:CreateWindow(Settings)
 			Slider.Visible = true
 			Slider.Parent = TabPage
 
-				Slider.BackgroundTransparency = 1
-				Slider.UIStroke.Transparency = 1
-				Slider.Title.TextTransparency = 1
+			SliderSettings.Range = SliderSettings.Range or {0, 100}
+			SliderSettings.Increment = SliderSettings.Increment or 1
+			SliderSettings.CurrentValue = math.clamp(SliderSettings.CurrentValue or SliderSettings.Range[1], SliderSettings.Range[1], SliderSettings.Range[2])
+
+			Slider.BackgroundTransparency = 1
+			Slider.UIStroke.Transparency = 1
+			Slider.Title.TextTransparency = 1
 
 			if SelectedTheme ~= QuantiXLibrary.Theme.Default then
 				Slider.Main.Shadow.Visible = false
@@ -3829,189 +3904,52 @@ function QuantiXLibrary:CreateWindow(Settings)
 			Slider.Main.Progress.UIStroke.Color = SelectedTheme.SliderStroke
 			Slider.Main.Progress.BackgroundColor3 = SelectedTheme.SliderProgress
 
-				TweenService:Create(Slider, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {BackgroundTransparency = 0}):Play()
-				TweenService:Create(Slider.UIStroke, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
-				TweenService:Create(Slider.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()
-
-			Slider.Main.Progress.Size =	UDim2.new(0, Slider.Main.AbsoluteSize.X * ((SliderSettings.CurrentValue + SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) > 5 and Slider.Main.AbsoluteSize.X * (SliderSettings.CurrentValue / (SliderSettings.Range[2] - SliderSettings.Range[1])) or 5, 1, 0)
-
-			if not SliderSettings.Suffix then
-				Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue)
-			else
-				Slider.Main.Information.Text = tostring(SliderSettings.CurrentValue) .. " " .. SliderSettings.Suffix
-			end
-
-			Slider.MouseEnter:Connect(function()
-				TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackgroundHover}):Play()
-			end)
-
-			Slider.MouseLeave:Connect(function()
-				TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
-			end)
-
-			Slider.Main.Interact.InputBegan:Connect(function(Input)
-				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then 
-					TweenService:Create(Slider.Main.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-					TweenService:Create(Slider.Main.Progress.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-					SLDragging = true 
-				end 
-			end)
-
-			Slider.Main.Interact.InputEnded:Connect(function(Input) 
-				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then 
-					TweenService:Create(Slider.Main.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0.4}):Play()
-					TweenService:Create(Slider.Main.Progress.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0.3}):Play()
-					SLDragging = false 
-				end 
-			end)
-
-			Slider.Main.Interact.MouseButton1Down:Connect(function(X)
-				local Current = Slider.Main.Progress.AbsolutePosition.X + Slider.Main.Progress.AbsoluteSize.X
-				local Start = Current
-				local Location = X
-				local Loop; Loop = RunService.Stepped:Connect(function()
-					if SLDragging then
-						Location = UserInputService:GetMouseLocation().X
-						Current = Current + 0.025 * (Location - Start)
-
-						if Location < Slider.Main.AbsolutePosition.X then
-							Location = Slider.Main.AbsolutePosition.X
-						elseif Location > Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X then
-							Location = Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X
-						end
-
-						if Current < Slider.Main.AbsolutePosition.X + 5 then
-							Current = Slider.Main.AbsolutePosition.X + 5
-						elseif Current > Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X then
-							Current = Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X
-						end
-
-						if Current <= Location and (Location - Start) < 0 then
-							Start = Location
-						elseif Current >= Location and (Location - Start) > 0 then
-							Start = Location
-						end
-						TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Current - Slider.Main.AbsolutePosition.X, 1, 0)}):Play()
-						local NewValue = SliderSettings.Range[1] + (Location - Slider.Main.AbsolutePosition.X) / Slider.Main.AbsoluteSize.X * (SliderSettings.Range[2] - SliderSettings.Range[1])
-
-						NewValue = math.floor(NewValue / SliderSettings.Increment + 0.5) * (SliderSettings.Increment * 10000000) / 10000000
-						NewValue = math.clamp(NewValue, SliderSettings.Range[1], SliderSettings.Range[2])
-
-						if not SliderSettings.Suffix then
-							Slider.Main.Information.Text = tostring(NewValue)
-						else
-							Slider.Main.Information.Text = tostring(NewValue) .. " " .. SliderSettings.Suffix
-						end
-
-						if SliderSettings.CurrentValue ~= NewValue then
-							local Success, Response = pcall(function()
-								SliderSettings.Callback(NewValue)
-							end)
-							if not Success then
-								TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = Color3.fromRGB(85, 0, 0)}):Play()
-								TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-								Slider.Title.Text = "Callback Error"
-								print("QuantiX | "..SliderSettings.Name.." Callback Error " ..tostring(Response))
-								warn('Check docs.sirius.menu for help with QuantiX specific development.')
-								task.wait(0.5)
-								Slider.Title.Text = SliderSettings.Name
-								TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
-								TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
-							end
-
-							SliderSettings.CurrentValue = NewValue
-							if not SliderSettings.Ext then
-								SaveConfiguration()
-							end
-						end
-					else
-						TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.3, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Location - Slider.Main.AbsolutePosition.X > 5 and Location - Slider.Main.AbsolutePosition.X or 5, 1, 0)}):Play()
-						Loop:Disconnect()
-					end
-				end)
-			end)
-
-				function SliderSettings:Set(NewVal)
-				local NewVal = math.clamp(NewVal, SliderSettings.Range[1], SliderSettings.Range[2])
-
-				TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(0, Slider.Main.AbsoluteSize.X * ((NewVal + SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])) > 5 and Slider.Main.AbsoluteSize.X * (NewVal / (SliderSettings.Range[2] - SliderSettings.Range[1])) or 5, 1, 0)}):Play()
-				Slider.Main.Information.Text = tostring(NewVal) .. " " .. (SliderSettings.Suffix or "")
-
-				local Success, Response = pcall(function()
-					SliderSettings.Callback(NewVal)
-				end)
-
-				if not Success then
-					TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = Color3.fromRGB(85, 0, 0)}):Play()
-					TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-					Slider.Title.Text = "Callback Error"
-					print("QuantiX | "..SliderSettings.Name.." Callback Error " ..tostring(Response))
-					warn('Check docs.sirius.menu for help with QuantiX specific development.')
-					task.wait(0.5)
-					Slider.Title.Text = SliderSettings.Name
-					TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackground}):Play()
-					TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
-				end
-
-				SliderSettings.CurrentValue = NewVal
-				if not SliderSettings.Ext then
-					SaveConfiguration()
-				end
-			end
-
-			if Settings.ConfigurationSaving then
-				if Settings.ConfigurationSaving.Enabled and SliderSettings.Flag then
-					QuantiXLibrary.Flags[SliderSettings.Flag] = SliderSettings
-				end
-			end
-
-			QuantiX.Main:GetPropertyChangedSignal('BackgroundColor3'):Connect(function()
-			if SelectedTheme ~= QuantiXLibrary.Theme.Default then
-				Slider.Main.Shadow.Visible = false
-			end
-
-			Slider.Main.BackgroundColor3 = SelectedTheme.SliderBackground
-			Slider.Main.UIStroke.Color = SelectedTheme.SliderStroke
-				Slider.Main.Progress.UIStroke.Color = SelectedTheme.SliderStroke
-			Slider.Main.Progress.BackgroundColor3 = SelectedTheme.SliderProgress
-			end)
-
-			return SliderSettings
 			-- Layering: progress under info; stroke is an adornment on Main
 			pcall(function()
 				local baseZ = Slider.Main.ZIndex or 1
 				Slider.Main.Progress.ZIndex = baseZ
 				Slider.Main.Information.ZIndex = baseZ + 1
 			end)
-			-- Helpers to compute pixel width for a given value and to apply size inside bounds
-            local function valueToPixels(val: number): number
-				local ratio = (val - SliderSettings.Range[1]) / (SliderSettings.Range[2] - SliderSettings.Range[1])
-				ratio = math.clamp(ratio, 0, 1)
-				return Slider.Main.AbsoluteSize.X * ratio
+
+			local function quantize(val: number, step: number): number
+				if not step or step <= 0 then return val end
+				local precision = 1e7
+				local quantized = math.floor(val / step + 0.5) * (step * precision) / precision
+				return math.clamp(quantized, SliderSettings.Range[1], SliderSettings.Range[2])
 			end
-            local function applyProgressPixels(px: number)
-                local heightPx = math.max(1, Slider.Main.AbsoluteSize.Y - (strokeThickness * 2))
-                -- Estimate corner inset as half of height (pill shape), bounded by any UICorner offset if present
-                local uic = Slider.Main:FindFirstChildOfClass("UICorner")
-                local uicOffset = (uic and uic.CornerRadius and uic.CornerRadius.Offset) or 0
-                local cornerInsetPx = math.max(uicOffset, math.floor(heightPx / 2 + 0.5))
-                cornerInsetPx = math.min(cornerInsetPx, math.floor((Slider.Main.AbsoluteSize.X - strokeThickness*2)/2))
-                local maxInnerWidth = math.max(1, Slider.Main.AbsoluteSize.X - (strokeThickness * 2) - (cornerInsetPx * 2))
-                local insetWidth = math.clamp(math.max(1, px - (strokeThickness * 2) - (cornerInsetPx * 2)), 1, maxInnerWidth)
-                Slider.Main.Progress.Position = UDim2.new(0, strokeThickness + cornerInsetPx, 0.5, 0)
-                Slider.Main.Progress.Size = UDim2.new(0, insetWidth, 0, heightPx)
-            end
+
+			local function formatNumber(val: number, step: number): string
+				if not step or step >= 1 then
+					return tostring(math.floor(val + 0.5))
+				end
+				local s = tostring(step)
+				local exp = string.match(s, "e%-(%d+)")
+				local decimals = exp and tonumber(exp) or (string.find(s, ".", 1, true) and (#s - string.find(s, ".", 1, true)) or 2)
+				decimals = math.clamp(decimals or 2, 0, 6)
+				local factor = 10 ^ decimals
+				return tostring(math.floor(val * factor + 0.5) / factor)
+			end
+
+			local function valueToRatio(val: number): number
+				local span = SliderSettings.Range[2] - SliderSettings.Range[1]
+				if span == 0 then return 0 end
+				return math.clamp((val - SliderSettings.Range[1]) / span, 0, 1)
+			end
+
+			local function getSuffixText(): string
+				if SliderSettings.Suffix and SliderSettings.Suffix ~= "" then
+					return " " .. SliderSettings.Suffix
+				end
+				return ""
+			end
 
 			TweenService:Create(Slider, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {BackgroundTransparency = 0}):Play()
 			TweenService:Create(Slider.UIStroke, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
-			TweenService:Create(Slider.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()	
+			TweenService:Create(Slider.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextTransparency = 0}):Play()
 
-			-- Initialize progress size inside the track
-			local initialPixels = math.max(5, valueToPixels(SliderSettings.CurrentValue))
-			applyProgressPixels(initialPixels)
-
-				local initialText = formatNumber(SliderSettings.CurrentValue, SliderSettings.Increment or 1)
-				Slider.Main.Information.Text = initialText .. (SliderSettings.Suffix and (" " .. SliderSettings.Suffix) or "")
+			Slider.Main.Progress.Position = UDim2.new(0, 0, 0, 0)
+			Slider.Main.Progress.Size = UDim2.new(valueToRatio(SliderSettings.CurrentValue), 0, 1, 0)
+			Slider.Main.Information.Text = formatNumber(SliderSettings.CurrentValue, SliderSettings.Increment) .. getSuffixText()
 
 			Slider.MouseEnter:Connect(function()
 				TweenService:Create(Slider, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.ElementBackgroundHover}):Play()
@@ -4022,54 +3960,31 @@ function QuantiXLibrary:CreateWindow(Settings)
 			end)
 
 			Slider.Main.Interact.InputBegan:Connect(function(Input)
-				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then 
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
 					TweenService:Create(Slider.Main.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
 					TweenService:Create(Slider.Main.Progress.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 1}):Play()
-					SLDragging = true 
-				end 
+					SLDragging = true
+				end
 			end)
 
-			Slider.Main.Interact.InputEnded:Connect(function(Input) 
-				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then 
+			Slider.Main.Interact.InputEnded:Connect(function(Input)
+				if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
 					TweenService:Create(Slider.Main.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0.4}):Play()
 					TweenService:Create(Slider.Main.Progress.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0.3}):Play()
-					SLDragging = false 
-				end 
+					SLDragging = false
+				end
 			end)
 
 			Slider.Main.Interact.MouseButton1Down:Connect(function(X)
-				local Current = Slider.Main.Progress.AbsolutePosition.X + Slider.Main.Progress.AbsoluteSize.X
-				local Start = Current
 				local Location = X
 				local Loop; Loop = RunService.Stepped:Connect(function()
 					if SLDragging then
-						Location = UserInputService:GetMouseLocation().X
-						Current = Current + 0.025 * (Location - Start)
-
-						if Location < Slider.Main.AbsolutePosition.X then
-							Location = Slider.Main.AbsolutePosition.X
-						elseif Location > Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X then
-							Location = Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X
-						end
-
-						if Current < Slider.Main.AbsolutePosition.X + 5 then
-							Current = Slider.Main.AbsolutePosition.X + 5
-						elseif Current > Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X then
-							Current = Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X
-						end
-
-						if Current <= Location and (Location - Start) < 0 then
-							Start = Location
-						elseif Current >= Location and (Location - Start) > 0 then
-							Start = Location
-						end
-							-- Keep progress clamped inside the track and at least 5px
-                        local ratio = math.clamp((Location - Slider.Main.AbsolutePosition.X) / math.max(1, Slider.Main.AbsoluteSize.X), 0, 1)
-                        TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(ratio, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0)}):Play()
-						local NewValue = SliderSettings.Range[1] + (Location - Slider.Main.AbsolutePosition.X) / Slider.Main.AbsoluteSize.X * (SliderSettings.Range[2] - SliderSettings.Range[1])
-						NewValue = quantize(NewValue, SliderSettings.Increment or 1)
-						local text = formatNumber(NewValue, SliderSettings.Increment or 1)
-						Slider.Main.Information.Text = text .. (SliderSettings.Suffix and (" " .. SliderSettings.Suffix) or "")
+						Location = math.clamp(UserInputService:GetMouseLocation().X, Slider.Main.AbsolutePosition.X, Slider.Main.AbsolutePosition.X + Slider.Main.AbsoluteSize.X)
+						local ratio = math.clamp((Location - Slider.Main.AbsolutePosition.X) / math.max(1, Slider.Main.AbsoluteSize.X), 0, 1)
+						TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(ratio, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0)}):Play()
+						local NewValue = SliderSettings.Range[1] + ratio * (SliderSettings.Range[2] - SliderSettings.Range[1])
+						NewValue = quantize(NewValue, SliderSettings.Increment)
+						Slider.Main.Information.Text = formatNumber(NewValue, SliderSettings.Increment) .. getSuffixText()
 
 						if SliderSettings.CurrentValue ~= NewValue then
 							local Success, Response = pcall(function()
@@ -4093,24 +4008,21 @@ function QuantiXLibrary:CreateWindow(Settings)
 							end
 						end
 					else
-                        local ratio = math.clamp((Location - Slider.Main.AbsolutePosition.X) / math.max(1, Slider.Main.AbsoluteSize.X), 0, 1)
-                        TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.3, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(ratio, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0)}):Play()
+						local ratio = valueToRatio(SliderSettings.CurrentValue)
+						TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.3, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(ratio, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0)}):Play()
 						Loop:Disconnect()
 					end
 				end)
 			end)
 
 			function SliderSettings:Set(NewVal)
-				local NewVal = math.clamp(NewVal, SliderSettings.Range[1], SliderSettings.Range[2])
-				NewVal = quantize(NewVal, SliderSettings.Increment or 1)
-
-                local px = math.max(5, valueToPixels(NewVal))
-                applyProgressPixels(px)
-					local text = formatNumber(NewVal, SliderSettings.Increment or 1)
-					Slider.Main.Information.Text = text .. " " .. (SliderSettings.Suffix or "")
+				local clampedVal = quantize(math.clamp(NewVal, SliderSettings.Range[1], SliderSettings.Range[2]), SliderSettings.Increment)
+				local ratio = valueToRatio(clampedVal)
+				TweenService:Create(Slider.Main.Progress, TweenInfo.new(0.45, Enum.EasingStyle.Exponential, Enum.EasingDirection.Out), {Size = UDim2.new(ratio, 0, 1, 0), Position = UDim2.new(0, 0, 0, 0)}):Play()
+				Slider.Main.Information.Text = formatNumber(clampedVal, SliderSettings.Increment) .. getSuffixText()
 
 				local Success, Response = pcall(function()
-					SliderSettings.Callback(NewVal)
+					SliderSettings.Callback(clampedVal)
 				end)
 
 				if not Success then
@@ -4125,7 +4037,7 @@ function QuantiXLibrary:CreateWindow(Settings)
 					TweenService:Create(Slider.UIStroke, TweenInfo.new(0.6, Enum.EasingStyle.Exponential), {Transparency = 0}):Play()
 				end
 
-				SliderSettings.CurrentValue = NewVal
+				SliderSettings.CurrentValue = clampedVal
 				if not SliderSettings.Ext then
 					SaveConfiguration()
 				end
@@ -4144,16 +4056,8 @@ function QuantiXLibrary:CreateWindow(Settings)
 
 				Slider.Main.BackgroundColor3 = SelectedTheme.SliderBackground
 				Slider.Main.UIStroke.Color = SelectedTheme.SliderStroke
-                Slider.Main.Progress.UIStroke.Color = SelectedTheme.SliderStroke
-                Slider.Main.Progress.BackgroundColor3 = SelectedTheme.SliderProgress
-                local px = valueToPixels(SliderSettings.CurrentValue)
-                applyProgressPixels(px)
-			end)
-
-			-- Adjust progress height when track resizes
-			Slider.Main:GetPropertyChangedSignal('AbsoluteSize'):Connect(function()
-				local px = valueToPixels(SliderSettings.CurrentValue)
-				applyProgressPixels(px)
+				Slider.Main.Progress.UIStroke.Color = SelectedTheme.SliderStroke
+				Slider.Main.Progress.BackgroundColor3 = SelectedTheme.SliderProgress
 			end)
 
 			function SliderSettings:Destroy()
@@ -4272,7 +4176,10 @@ end
 local hideHotkeyConnection -- Has to be initialized here since the connection is made later in the script
 function QuantiXLibrary:Destroy()
 	QuantiXDestroyed = true
-	hideHotkeyConnection:Disconnect()
+	if hideHotkeyConnection then
+		hideHotkeyConnection:Disconnect()
+		hideHotkeyConnection = nil
+	end
 	QuantiX:Destroy()
 end
 
@@ -4345,7 +4252,7 @@ if Topbar:FindFirstChild('Settings') then
 	Topbar.Settings.MouseButton1Click:Connect(function()
 		task.spawn(function()
 			for _, OtherTabButton in ipairs(TabList:GetChildren()) do
-				if OtherTabButton.Name ~= "Template" and OtherTabButton.ClassName == "Frame" and OtherTabButton ~= TabButton and OtherTabButton.Name ~= "Placeholder" then
+				if OtherTabButton.Name ~= "Template" and OtherTabButton.ClassName == "Frame" and OtherTabButton.Name ~= "Placeholder" then
 					TweenService:Create(OtherTabButton, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {BackgroundColor3 = SelectedTheme.TabBackground}):Play()
 					TweenService:Create(OtherTabButton.Title, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {TextColor3 = SelectedTheme.TabTextColor}):Play()
 					TweenService:Create(OtherTabButton.Image, TweenInfo.new(0.7, Enum.EasingStyle.Exponential), {ImageColor3 = SelectedTheme.TabTextColor}):Play()
@@ -4356,7 +4263,9 @@ if Topbar:FindFirstChild('Settings') then
 				end
 			end
 
-			Elements.UIPageLayout:JumpTo(Elements['QuantiX Settings'])
+			if Elements:FindFirstChild('QuantiX Settings') then
+				Elements.UIPageLayout:JumpTo(Elements['QuantiX Settings'])
+			end
 		end)
 	end)
 
